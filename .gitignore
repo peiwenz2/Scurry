@@ -1,0 +1,11 @@
+# build artifacts
+Scurry.app/
+.build/
+*.o
+*.swiftmodule
+
+# macOS
+.DS_Store
+
+# keep generated README assets out of source control by default
+assets/glyph-*.png
