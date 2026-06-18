@@ -26,5 +26,7 @@
     <true/>
     <key>NSHumanReadableCopyright</key>
     <string>Copyright © 2026 Peiwen Zhang. MIT License.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Scurry lists your iTerm2 windows and switches to the one you pick.</string>
 </dict>
 </plist>

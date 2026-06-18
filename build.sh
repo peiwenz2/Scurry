@@ -29,7 +29,9 @@ else
 fi
 "$BIN" --export-icons "$ROOT/assets" >/dev/null 2>&1 || true
 
-echo "==> sign (ad-hoc, so the Accessibility grant sticks across launches)"
-codesign --force --deep --sign - "$OUT" >/dev/null 2>&1 || echo "   sign skipped"
+echo "==> sign (stable self-signed identity, so permissions persist across rebuilds)"
+codesign --force --deep --sign "Scurry Self-Signed" "$OUT" >/dev/null 2>&1 \
+  || codesign --force --deep --sign - "$OUT" >/dev/null 2>&1 \
+  || echo "   sign skipped"
 
 echo "==> done: $OUT"

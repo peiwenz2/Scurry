@@ -1,11 +1,13 @@
 import AppKit
 import SwiftUI
+import Carbon.HIToolbox
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
     private let model = SwitcherModel()
     private let switcher = WindowSwitcher()
+    private let hotkey = Hotkey()
 
     private var globalMonitor: Any?
     private var localMonitor: Any?
@@ -34,12 +36,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentViewController = host
 
         installHoverMonitors()
+
+        // Global hotkey: ⌥Space pops the switcher (keyboard-only switching).
+        hotkey.register(keyCode: UInt32(kVK_Space), modifiers: UInt32(optionKey)) { [weak self] in
+            self?.toggleFromHotkey()
+        }
+
         _ = switcher.isTrusted(prompt: true) // nudge the Accessibility prompt on first launch
+        // Provoke the "control iTerm2" prompt up front so all iTerm windows can load.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            self?.switcher.primeITermAutomation()
+        }
     }
 
     // MARK: - Actions
 
     @objc private func iconClicked() {
+        popover.isShown ? closePopover() : showPopover()
+    }
+
+    private func toggleFromHotkey() {
         popover.isShown ? closePopover() : showPopover()
     }
 
@@ -72,7 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if popover.isShown { popover.performClose(nil) }
     }
 
-    // MARK: - Hover
+    // MARK: - Hover (open on brush, close when the cursor leaves icon + popover)
 
     private func installHoverMonitors() {
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in

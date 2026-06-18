@@ -1,12 +1,14 @@
 import AppKit
 import ApplicationServices
 
-/// Enumerates and raises windows across every regular app, via the Accessibility API.
-/// One permission (Accessibility) covers all apps — iTerm2, VSCode, browsers, anything.
+/// Enumerates and raises windows.
+///   • iTerm2 → AppleScript: sees ALL its windows across every Space/display, and
+///     `select` jumps to any of them (the Accessibility API only sees the current Space).
+///   • Every other regular app → the Accessibility API.
 final class WindowSwitcher {
     private let ownPID = ProcessInfo.processInfo.processIdentifier
+    private let iTermBundleID = "com.googlecode.iterm2"
 
-    // AX attribute / action names (stable public strings).
     private enum AX {
         static let windows = "AXWindows"
         static let title = "AXTitle"
@@ -19,7 +21,6 @@ final class WindowSwitcher {
 
     // MARK: - Permission
 
-    /// Is this process trusted for Accessibility? Pass prompt:true to show the system prompt.
     func isTrusted(prompt: Bool = false) -> Bool {
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         return AXIsProcessTrustedWithOptions([key: prompt] as CFDictionary)
@@ -31,10 +32,17 @@ final class WindowSwitcher {
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         var groups: [AppGroup] = []
 
+        // iTerm2 first, via AppleScript (sees all Spaces). Falls back to AX if denied.
+        let itermViaAppleScript = fetchITermGroup(frontPID: frontPID)
+        if let itermViaAppleScript { groups.append(itermViaAppleScript) }
+
+        // Everything else via the Accessibility API
+        // (iTerm2 included here only if its AppleScript path failed — e.g. Automation not granted).
         for app in NSWorkspace.shared.runningApplications {
             guard app.activationPolicy == .regular,
                   app.processIdentifier != ownPID,
                   !app.isTerminated else { continue }
+            if app.bundleIdentifier == iTermBundleID && itermViaAppleScript != nil { continue }
 
             let pid = app.processIdentifier
             let axApp = AXUIElementCreateApplication(pid)
@@ -44,7 +52,7 @@ final class WindowSwitcher {
             for (idx, axWin) in axWindows.enumerated() {
                 let subrole = copyString(axWin, AX.subrole)
                 let title = copyString(axWin, AX.title) ?? ""
-                if let subrole, subrole != AX.standardWindow { continue }   // skip sheets/dialogs/panels
+                if let subrole, subrole != AX.standardWindow { continue }
                 if subrole == nil && title.isEmpty { continue }
                 let minimized = copyBool(axWin, AX.minimized)
                 let isMain = copyBool(axWin, AX.main)
@@ -56,7 +64,7 @@ final class WindowSwitcher {
                     pid: pid,
                     isMinimized: minimized,
                     isFrontmost: pid == frontPID && isMain,
-                    ax: axWin))
+                    raise: .ax(axWin)))
             }
             guard !windows.isEmpty else { continue }
             windows.sort(by: windowOrder)
@@ -69,6 +77,66 @@ final class WindowSwitcher {
         }
         groups.sort(by: groupOrder)
         return groups
+    }
+
+    private func fetchITermGroup(frontPID: pid_t?) -> AppGroup? {
+        guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == iTermBundleID }),
+              !app.isTerminated else { return nil }
+        let source = """
+        set TB to tab
+        set LF to linefeed
+        tell application id "com.googlecode.iterm2"
+          set curID to -1
+          try
+            set curID to id of current window
+          end try
+          set out to ""
+          repeat with w in windows
+            set wid to id of w
+            set isCur to "0"
+            if wid = curID then set isCur to "1"
+            set sName to ""
+            try
+              set sName to name of current session of current tab of w
+            on error
+              try
+                set sName to name of w
+              end try
+            end try
+            set out to out & (wid as string) & TB & isCur & TB & sName & LF
+          end repeat
+          return out
+        end tell
+        """
+        guard let raw = runAppleScript(source) else { return nil }
+        let pid = app.processIdentifier
+        var windows: [AppWindow] = []
+        for line in raw.components(separatedBy: .newlines) {
+            if line.trimmingCharacters(in: .whitespaces).isEmpty { continue }
+            let parts = line.components(separatedBy: "\t")
+            guard parts.count >= 3, let wid = Int(parts[0]) else { continue }
+            let isCur = parts[1] == "1"
+            let title = parts[2...].joined(separator: "\t").trimmingCharacters(in: .whitespaces)
+            windows.append(AppWindow(
+                id: "iterm-\(wid)",
+                title: title,
+                appName: app.localizedName ?? "iTerm2",
+                bundleID: iTermBundleID,
+                pid: pid,
+                isMinimized: false,
+                isFrontmost: pid == frontPID && isCur,
+                raise: .iterm(wid)))
+        }
+        guard !windows.isEmpty else { return nil }
+        windows.sort(by: windowOrder)
+        return AppGroup(id: iTermBundleID, appName: app.localizedName ?? "iTerm2",
+                        icon: app.icon, windows: windows, isFrontApp: pid == frontPID)
+    }
+
+    /// Provoke the "control iTerm2" Automation prompt up front (harmless query).
+    func primeITermAutomation() {
+        guard NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == iTermBundleID }) else { return }
+        _ = runAppleScript("tell application id \"com.googlecode.iterm2\" to count windows")
     }
 
     private func windowOrder(_ a: AppWindow, _ b: AppWindow) -> Bool {
@@ -85,16 +153,36 @@ final class WindowSwitcher {
     // MARK: - Activation
 
     func activate(_ window: AppWindow) {
-        if window.isMinimized {
-            AXUIElementSetAttributeValue(window.ax, AX.minimized as CFString, kCFBooleanFalse)
+        switch window.raise {
+        case .ax(let ax):
+            if window.isMinimized {
+                AXUIElementSetAttributeValue(ax, AX.minimized as CFString, kCFBooleanFalse)
+            }
+            AXUIElementSetAttributeValue(ax, AX.main as CFString, kCFBooleanTrue)
+            AXUIElementPerformAction(ax, AX.raise as CFString)
+            NSRunningApplication(processIdentifier: window.pid)?
+                .activate(options: [.activateIgnoringOtherApps])
+        case .iterm(let wid):
+            _ = runAppleScript("""
+            tell application id "com.googlecode.iterm2"
+              activate
+              try
+                tell window id \(wid) to select
+              end try
+            end tell
+            """)
         }
-        AXUIElementSetAttributeValue(window.ax, AX.main as CFString, kCFBooleanTrue)
-        AXUIElementPerformAction(window.ax, AX.raise as CFString)
-        NSRunningApplication(processIdentifier: window.pid)?
-            .activate(options: [.activateIgnoringOtherApps])
     }
 
-    // MARK: - AX value helpers
+    // MARK: - Helpers
+
+    private func runAppleScript(_ source: String) -> String? {
+        var err: NSDictionary?
+        guard let script = NSAppleScript(source: source) else { return nil }
+        let desc = script.executeAndReturnError(&err)
+        if err != nil { return nil }
+        return desc.stringValue
+    }
 
     private func copyElements(_ el: AXUIElement, _ attr: String) -> [AXUIElement]? {
         var ref: CFTypeRef?

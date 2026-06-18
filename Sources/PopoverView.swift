@@ -148,6 +148,9 @@ struct PopoverView: View {
             Button(action: onRecheck) {
                 Text("I’ve enabled it — recheck").font(.system(size: 11))
             }.buttonStyle(.plain).foregroundStyle(.secondary)
+            Button(action: onQuit) {
+                Text("Quit Scurry").font(.system(size: 11))
+            }.buttonStyle(.plain).foregroundStyle(.tertiary)
         }
         .frame(maxWidth: .infinity).padding(.vertical, 24).padding(.horizontal, 20)
     }
