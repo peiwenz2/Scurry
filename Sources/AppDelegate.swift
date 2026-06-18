@@ -43,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         _ = switcher.isTrusted(prompt: true) // nudge the Accessibility prompt on first launch
+        switcher.requestScreenRecording()    // for all-app, all-Space window titles
         // Provoke the "control iTerm2" prompt up front so all iTerm windows can load.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             self?.switcher.primeITermAutomation()

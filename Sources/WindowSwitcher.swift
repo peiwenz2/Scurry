@@ -1,10 +1,17 @@
 import AppKit
 import ApplicationServices
+import CoreGraphics
+
+/// Private AX SPI: map an AX window element to its CGWindowID (used to raise the
+/// exact window picked from the CGWindowList enumeration). Same API AltTab uses.
+@_silgen_name("_AXUIElementGetWindow")
+private func _AXUIElementGetWindow(_ element: AXUIElement, _ identifier: UnsafeMutablePointer<CGWindowID>) -> AXError
 
 /// Enumerates and raises windows.
-///   • iTerm2 → AppleScript: sees ALL its windows across every Space/display, and
-///     `select` jumps to any of them (the Accessibility API only sees the current Space).
-///   • Every other regular app → the Accessibility API.
+///   • iTerm2 → AppleScript: ALL windows across every Space, exact raise.
+///   • Every other app → CGWindowList (all Spaces) when Screen Recording is granted
+///     (needed for window titles); otherwise falls back to the Accessibility API
+///     (current Space only). Raise: activate the app + AX-match the CGWindowID.
 final class WindowSwitcher {
     private let ownPID = ProcessInfo.processInfo.processIdentifier
     private let iTermBundleID = "com.googlecode.iterm2"
@@ -19,12 +26,14 @@ final class WindowSwitcher {
         static let raise = "AXRaise"
     }
 
-    // MARK: - Permission
+    // MARK: - Permissions
 
     func isTrusted(prompt: Bool = false) -> Bool {
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         return AXIsProcessTrustedWithOptions([key: prompt] as CFDictionary)
     }
+    func hasScreenRecording() -> Bool { CGPreflightScreenCaptureAccess() }
+    func requestScreenRecording() { _ = CGRequestScreenCaptureAccess() }
 
     // MARK: - Enumeration
 
@@ -32,38 +41,89 @@ final class WindowSwitcher {
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         var groups: [AppGroup] = []
 
-        // iTerm2 first, via AppleScript (sees all Spaces). Falls back to AX if denied.
-        let itermViaAppleScript = fetchITermGroup(frontPID: frontPID)
-        if let itermViaAppleScript { groups.append(itermViaAppleScript) }
+        // iTerm2 via AppleScript (all Spaces, exact titles + raise).
+        let iterm = fetchITermGroup(frontPID: frontPID)
+        if let iterm { groups.append(iterm) }
+        let iTermHandled = iterm != nil
 
-        // Everything else via the Accessibility API
-        // (iTerm2 included here only if its AppleScript path failed — e.g. Automation not granted).
+        // Everything else: CGWindowList (all Spaces) if we can read titles, else AX (current Space).
+        if hasScreenRecording() {
+            groups.append(contentsOf: fetchCGGroups(iTermHandled: iTermHandled, frontPID: frontPID))
+        } else {
+            groups.append(contentsOf: fetchAXGroups(iTermHandled: iTermHandled, frontPID: frontPID))
+        }
+        groups.sort(by: groupOrder)
+        return groups
+    }
+
+    /// All windows of all apps across every Space, via the window server. Needs Screen Recording for titles.
+    private func fetchCGGroups(iTermHandled: Bool, frontPID: pid_t?) -> [AppGroup] {
+        let list = (CGWindowListCopyWindowInfo([], kCGNullWindowID) as? [[String: Any]]) ?? []
+        var byPID: [pid_t: [AppWindow]] = [:]
+        var order: [pid_t] = []
+        for w in list {
+            guard (w[kCGWindowLayer as String] as? Int) == 0 else { continue }
+            guard let pidNum = w[kCGWindowOwnerPID as String] as? Int else { continue }
+            let pid = pid_t(pidNum)
+            if pid == ownPID { continue }
+            guard let app = NSRunningApplication(processIdentifier: pid),
+                  app.activationPolicy == .regular, !app.isTerminated else { continue }
+            if app.bundleIdentifier == iTermBundleID && iTermHandled { continue }
+            let title = (w[kCGWindowName as String] as? String) ?? ""
+            guard !title.isEmpty else { continue }                 // skip helper/untitled surfaces
+            if let b = w[kCGWindowBounds as String] as? [String: Any],
+               let h = b["Height"] as? Double, h < 80 { continue } // skip tooltips/popovers
+            guard let num = w[kCGWindowNumber as String] as? Int else { continue }
+            let aw = AppWindow(
+                id: "cg-\(num)",
+                title: title,
+                appName: app.localizedName ?? "App",
+                bundleID: app.bundleIdentifier,
+                pid: pid,
+                isMinimized: false,
+                isFrontmost: pid == frontPID,
+                raise: .cgWindow(CGWindowID(num)))
+            if byPID[pid] == nil { order.append(pid) }
+            byPID[pid, default: []].append(aw)
+        }
+        var groups: [AppGroup] = []
+        for pid in order {
+            guard let app = NSRunningApplication(processIdentifier: pid), let windows = byPID[pid] else { continue }
+            groups.append(AppGroup(
+                id: app.bundleIdentifier ?? "\(pid)",
+                appName: app.localizedName ?? "App",
+                icon: app.icon,
+                windows: windows.sorted(by: windowOrder),
+                isFrontApp: pid == frontPID))
+        }
+        return groups
+    }
+
+    /// Current-Space fallback when Screen Recording isn't granted.
+    private func fetchAXGroups(iTermHandled: Bool, frontPID: pid_t?) -> [AppGroup] {
+        var groups: [AppGroup] = []
         for app in NSWorkspace.shared.runningApplications {
             guard app.activationPolicy == .regular,
                   app.processIdentifier != ownPID,
                   !app.isTerminated else { continue }
-            if app.bundleIdentifier == iTermBundleID && itermViaAppleScript != nil { continue }
-
+            if app.bundleIdentifier == iTermBundleID && iTermHandled { continue }
             let pid = app.processIdentifier
             let axApp = AXUIElementCreateApplication(pid)
             guard let axWindows = copyElements(axApp, AX.windows), !axWindows.isEmpty else { continue }
-
             var windows: [AppWindow] = []
             for (idx, axWin) in axWindows.enumerated() {
                 let subrole = copyString(axWin, AX.subrole)
                 let title = copyString(axWin, AX.title) ?? ""
                 if let subrole, subrole != AX.standardWindow { continue }
                 if subrole == nil && title.isEmpty { continue }
-                let minimized = copyBool(axWin, AX.minimized)
-                let isMain = copyBool(axWin, AX.main)
                 windows.append(AppWindow(
                     id: "\(pid)-\(idx)",
                     title: title,
                     appName: app.localizedName ?? "App",
                     bundleID: app.bundleIdentifier,
                     pid: pid,
-                    isMinimized: minimized,
-                    isFrontmost: pid == frontPID && isMain,
+                    isMinimized: copyBool(axWin, AX.minimized),
+                    isFrontmost: pid == frontPID && copyBool(axWin, AX.main),
                     raise: .ax(axWin)))
             }
             guard !windows.isEmpty else { continue }
@@ -75,7 +135,6 @@ final class WindowSwitcher {
                 windows: windows,
                 isFrontApp: pid == frontPID))
         }
-        groups.sort(by: groupOrder)
         return groups
     }
 
@@ -162,6 +221,7 @@ final class WindowSwitcher {
             AXUIElementPerformAction(ax, AX.raise as CFString)
             NSRunningApplication(processIdentifier: window.pid)?
                 .activate(options: [.activateIgnoringOtherApps])
+
         case .iterm(let wid):
             _ = runAppleScript("""
             tell application id "com.googlecode.iterm2"
@@ -171,6 +231,23 @@ final class WindowSwitcher {
               end try
             end tell
             """)
+
+        case .cgWindow(let wid):
+            NSRunningApplication(processIdentifier: window.pid)?
+                .activate(options: [.activateIgnoringOtherApps])
+            // Raise the exact window if it's reachable via AX (current Space after activate).
+            let axApp = AXUIElementCreateApplication(window.pid)
+            if let axWindows = copyElements(axApp, AX.windows) {
+                for axWin in axWindows {
+                    var wmid: CGWindowID = 0
+                    if _AXUIElementGetWindow(axWin, &wmid) == .success, wmid == wid {
+                        AXUIElementSetAttributeValue(axWin, AX.minimized as CFString, kCFBooleanFalse)
+                        AXUIElementSetAttributeValue(axWin, AX.main as CFString, kCFBooleanTrue)
+                        AXUIElementPerformAction(axWin, AX.raise as CFString)
+                        break
+                    }
+                }
+            }
         }
     }
 

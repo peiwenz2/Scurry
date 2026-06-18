@@ -1,10 +1,12 @@
 import AppKit
 import ApplicationServices
+import CoreGraphics
 
 /// How a given window gets raised to the front.
 enum WindowRaise {
-    case ax(AXUIElement)   // generic apps, via the Accessibility API
-    case iterm(Int)        // iTerm2 window id, via AppleScript (works across Spaces)
+    case ax(AXUIElement)        // generic apps, current Space, via Accessibility
+    case iterm(Int)             // iTerm2 window id, via AppleScript (all Spaces)
+    case cgWindow(CGWindowID)   // any app, any Space, via CGWindowList + AX match
 }
 
 /// A single window belonging to some app.
